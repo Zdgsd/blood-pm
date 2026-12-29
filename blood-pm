@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""blood-pm: a receipt layer for Blood.
+
+Binds a checker result to the package revision it judged, so "this package is
+checked" becomes evidence instead of a manifest claim. v0 prototype: Python
+>= 3.11 + the `blood` toolchain. The real CLI will live in the compiler
+(cli/blood-pm/, written in Blood); this prototype validates the receipt format
+and workflow first.
+
+Usage:
+  blood-pm check [PKG]        run `blood check`, record a receipt
+  blood-pm proof-status       render the verdict table from recorded receipts
+  blood-pm mutate [PKG]       weaken an effect annotation, re-check, report what the checker pins
+  blood-pm receipt [FILE]     print or validate a receipt
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BLOOD = os.environ.get("BLOOD_BIN", os.path.expanduser("~/.blood/bin/blood"))
+RECEIPTS_DIR = ".blood-pm/receipts"
+
+# Effect annotations Blood's checker can pin: `needs { S }` / `fails { E }` on a
+# fn signature. Dropping the whole block is the weaken: does the checker still
+# pass without the declared promise?
+EFFECT_ANN_RE = re.compile(r"\s*\b(needs|fails)\s*\{[^}]*\}")
+
+
+def find_effect_annotations(text: str) -> list[tuple[int, int, str]]:
+    """Return (start, end, annotation_text) for each non-comment needs/fails annotation."""
+    out = []
+    for m in EFFECT_ANN_RE.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if "//" in text[line_start:m.start()]:
+            continue  # inside a `//` comment
+        out.append((m.start(), m.end(), m.group(0).strip()))
+    return out
+
+
+# ---------------------------------------------------------------- helpers
+
+def blood_version() -> str:
+    try:
+        r = subprocess.run([BLOOD, "--version"], capture_output=True, text=True, timeout=10)
+        parts = r.stdout.strip().split()
+        if len(parts) >= 2 and parts[0] == "blood":
+            return parts[1]
+    except Exception:
+        pass
+    return "unknown"
+
+
+def package_tree_hash(pkg: Path) -> str:
+    """Canonical hash of a Blood package's .blood files (registry-independent revision)."""
+    h = hashlib.sha256()
+    for f in sorted(pkg.rglob("*.blood")):
+        rel = f.relative_to(pkg)
+        h.update(str(rel).encode())
+        h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def git_revision(pkg: Path) -> str:
+    """git HEAD if available, else the canonical package-tree hash."""
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=pkg,
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return package_tree_hash(pkg)
+
+
+def parse_manifest(pkg: Path) -> tuple[str, str]:
+    manifest = pkg / "package.blood"
+    name, version = "unknown", "unknown"
+    if manifest.exists():
+        text = manifest.read_text()
+        m = re.search(r'name:\s*"([^"]+)"', text)
+        if m:
+            name = m.group(1)
+        m = re.search(r'version:\s*"([^"]+)"', text)
+        if m:
+            version = m.group(1)
+    return name, version
+
+
+def run_blood_check(pkg: Path) -> tuple[str, str, int]:
+    """Run `blood check` in pkg. Returns (verdict, diagnostics, returncode)."""
+    try:
+        r = subprocess.run([BLOOD, "check"], cwd=pkg,
+                           capture_output=True, text=True, timeout=180)
+    except FileNotFoundError:
+        return "incomplete", f"blood not found at {BLOOD}", 127
+    except subprocess.TimeoutExpired:
+        return "incomplete", "blood check timed out", 124
+    out = (r.stdout + r.stderr).strip()
+    verdict = "pass" if r.returncode == 0 else "fail"
+    return verdict, out, r.returncode
+
+
+def file_hashes(pkg: Path) -> list[dict]:
+    out = []
+    for f in sorted(pkg.rglob("*.blood")):
+        out.append({
+            "path": str(f.relative_to(pkg)),
+            "hash": hashlib.sha256(f.read_bytes()).hexdigest()[:16],
+        })
+    return out
+
+
+def receipts_path(pkg: Path) -> Path:
+    return pkg / RECEIPTS_DIR
+
+
+def record_receipt(receipt: dict) -> Path:
+    d = receipts_path(Path(receipt["_pkg"]))
+    d.mkdir(parents=True, exist_ok=True)
+    name = receipt["package"]["name"]
+    version = receipt["package"]["version"]
+    rev = receipt["revision"][:8]
+    p = d / f"{name}-{version}-{rev}.json"
+    p.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    return p
+
+
+def load_receipts(pkg: Path) -> list[dict]:
+    d = receipts_path(pkg)
+    if not d.exists():
+        return []
+    out = []
+    for f in sorted(d.glob("*.json")):
+        try:
+            out.append(json.loads(f.read_text()))
+        except Exception:
+            pass
+    return out
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_check(args) -> int:
+    pkg = Path(args.pkg).resolve()
+    if not (pkg / "package.blood").exists():
+        print(f"error: no package.blood in {pkg}", file=sys.stderr)
+        return 1
+    name, version = parse_manifest(pkg)
+    verdict, diagnostics, rc = run_blood_check(pkg)
+    receipt = {
+        "package": {"name": name, "version": version},
+        "revision": git_revision(pkg),
+        "checker": {"identity": "blood-check", "version": blood_version()},
+        "files": file_hashes(pkg),
+        "verdict": verdict,
+        "diagnostics": diagnostics,
+    }
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+    receipt["receipt"] = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    receipt["_pkg"] = str(pkg)
+    p = record_receipt(receipt)
+    glyph = {"pass": "OK", "fail": "XX", "incomplete": "??"}[verdict]
+    print(f"[{glyph}] {name} {version} @ {receipt['revision'][:8]} -> {verdict}")
+    if diagnostics and verdict != "pass":
+        for line in diagnostics.splitlines()[:8]:
+            print(f"    {line}")
+    print(f"    receipt: {p.relative_to(pkg)}")
+    return 0 if verdict == "pass" else 1
+
+
+def cmd_proof_status(args) -> int:
+    pkg = Path(args.pkg).resolve()
+    receipts = load_receipts(pkg)
+    if not receipts:
+        print(f"no receipts recorded in {pkg} (run: blood-pm check {pkg})")
+        return 1
+    # latest receipt per package@version
+    latest: dict[tuple, dict] = {}
+    for r in receipts:
+        key = (r["package"]["name"], r["package"]["version"])
+        if key not in latest or r["revision"] > latest[key]["revision"]:
+            latest[key] = r
+    print(f"{'PACKAGE':<24} {'REV':<10} {'CHECKER':<22} {'VERDICT':<10}")
+    print("-" * 70)
+    for (name, version), r in sorted(latest.items()):
+        glyph = {"pass": "+", "fail": "x", "incomplete": "?"}[r["verdict"]]
+        checker = f"{r['checker']['identity']} {r['checker']['version']}"
+        print(f"{name+' '+version:<24} {r['revision'][:8]:<10} {checker:<22} {glyph} {r['verdict']}")
+    return 0
+
+
+def cmd_mutate(args) -> int:
+    """Weaken each effect annotation, re-run blood check, report what the checker pins."""
+    pkg = Path(args.pkg).resolve()
+    if not (pkg / "package.blood").exists():
+        print(f"error: no package.blood in {pkg}", file=sys.stderr)
+        return 1
+    base_verdict, base_diag, base_rc = run_blood_check(pkg)
+    if base_verdict != "pass":
+        print(f"baseline `blood check` does not pass ({base_verdict}); mutate needs a clean baseline")
+        for line in base_diag.splitlines()[:6]:
+            print(f"    {line}")
+        return 1
+    # find every `needs { S }` / `fails { E }` annotation span across .blood files
+    mutations: list[tuple[str, str, str]] = []  # (file, annotation, mutated_text)
+    for f in sorted(pkg.rglob("*.blood")):
+        text = f.read_text()
+        for start, end, ann in find_effect_annotations(text):
+            mutated = text[:start] + text[end:]
+            mutations.append((str(f.relative_to(pkg)), ann, mutated))
+    if not mutations:
+        print("no effect annotations (needs/fails) found to mutate")
+        return 0
+    print(f"baseline: {base_verdict}  |  {len(mutations)} effect annotation(s) to weaken\n")
+    survivors = caught = 0
+    with tempfile.TemporaryDirectory() as td:
+        for rel, ann, mutated_text in mutations:
+            work = Path(td) / "pkg"
+            if work.exists():
+                shutil.rmtree(work)
+            shutil.copytree(pkg, work, ignore=shutil.ignore_patterns(".blood-pm", ".git"))
+            target = work / rel
+            target.write_text(mutated_text)
+            verdict, _, rc = run_blood_check(work)
+            status = "SURVIVED" if verdict == "pass" else "CAUGHT"
+            if status == "SURVIVED":
+                survivors += 1
+            else:
+                caught += 1
+            print(f"  {status:<9} drop {ann[:64]}")
+    print(f"\n{caught} caught, {survivors} survived")
+    if survivors:
+        print("survivors are the promises the checker does NOT pin: decorative, not load-bearing")
+    return 0
+
+
+def cmd_receipt(args) -> int:
+    if args.file:
+        p = Path(args.file)
+        if not p.exists():
+            print(f"error: no such receipt: {p}", file=sys.stderr)
+            return 1
+        receipt = json.loads(p.read_text())
+    else:
+        receipts = load_receipts(Path.cwd())
+        if not receipts:
+            print("no receipts in cwd (run: blood-pm check)")
+            return 1
+        receipt = receipts[-1]
+    receipt.pop("_pkg", None)
+    # validate: recompute canonical hash
+    canonical = json.dumps(receipt, sort_keys=True, separators=(",", ":"))
+    recomputed = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    valid = recomputed == receipt.get("receipt")
+    print(json.dumps(receipt, indent=2, sort_keys=True))
+    print(f"\n[{'OK' if valid else 'XX'}] receipt hash {'valid' if valid else 'MISMATCH'} (recomputed {recomputed})")
+    return 0 if valid else 1
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="blood-pm", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("check", help="run blood check, record a receipt")
+    p.add_argument("pkg", nargs="?", default=".", help="package dir (default: cwd)")
+    p.set_defaults(fn=cmd_check)
+
+    p = sub.add_parser("proof-status", help="render the verdict table from receipts")
+    p.add_argument("pkg", nargs="?", default=".", help="package dir (default: cwd)")
+    p.set_defaults(fn=cmd_proof_status)
+
+    p = sub.add_parser("mutate", help="weaken an effect annotation, re-check, report what the checker pins")
+    p.add_argument("pkg", nargs="?", default=".", help="package dir (default: cwd)")
+    p.set_defaults(fn=cmd_mutate)
+
+    p = sub.add_parser("receipt", help="print or validate a receipt")
+    p.add_argument("file", nargs="?", default=None, help="receipt JSON path")
+    p.set_defaults(fn=cmd_receipt)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

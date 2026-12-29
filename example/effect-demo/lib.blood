@@ -1,0 +1,19 @@
+namespace effect_demo
+
+// A promise the body does not actually keep: `needs { std.sys.Stdio }` is
+// declared but the body never touches Stdio. Mutating it away is the showcase.
+pub fn uses_stdio() -> u8 needs { std.sys.Stdio } {
+    0
+}
+
+@derive(Copy, Show) struct TooBig { n: u64 }
+
+// A declared failure row: drop `fails { TooBig }` and the checker must decide
+// whether the `fail TooBig { n }` in the body still type-checks.
+pub fn checked(n: u64) -> u64 fails { TooBig } {
+    if n > 100 { fail TooBig { n } } else { n }
+}
+
+test "checked rejects big" {
+    assert checked(50)? == 50
+}
